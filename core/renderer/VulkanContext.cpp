@@ -142,7 +142,10 @@ void VulkanContext::shutdown() {
         m_sampler = VK_NULL_HANDLE;
     }
     if (m_device != VK_NULL_HANDLE) {
-        vkDestroyDevice(m_device, nullptr);
+        if (m_placebo)
+            pl_vulkan_destroy(&m_placebo);
+        else
+            vkDestroyDevice(m_device, nullptr);
         m_device = VK_NULL_HANDLE;
     }
     if (m_vkSurface != VK_NULL_HANDLE) {
@@ -150,9 +153,13 @@ void VulkanContext::shutdown() {
         m_vkSurface = VK_NULL_HANDLE;
     }
     if (m_instance != VK_NULL_HANDLE) {
-        vkDestroyInstance(m_instance, nullptr);
+        if (m_plInstance)
+            pl_vk_inst_destroy(&m_plInstance);
+        else
+            vkDestroyInstance(m_instance, nullptr);
         m_instance = VK_NULL_HANDLE;
     }
+    pl_log_destroy(&m_log);
     m_swapchainDirty = false;
 }
 
@@ -177,7 +184,17 @@ bool VulkanContext::initInstance(bool withSurface) {
         .enabledExtensionCount = extCount,
         .ppEnabledExtensionNames = extCount ? exts : nullptr,
     };
-    if (vkCreateInstance(&ici, nullptr, &m_instance) != VK_SUCCESS) {
+    pl_log_params logParams{};
+    logParams.log_cb = pl_log_simple;
+    logParams.log_level = PL_LOG_WARN;
+    m_log = pl_log_create(PL_API_VER, &logParams);
+    auto params = pl_vk_inst_default_params;
+    params.extensions = exts;
+    params.num_extensions = extCount;
+    m_plInstance = pl_vk_inst_create(m_log, &params);
+    if (m_plInstance)
+        m_instance = m_plInstance->instance;
+    else if (vkCreateInstance(&ici, nullptr, &m_instance) != VK_SUCCESS) {
         LAY_ERR("vkCreateInstance failed");
         return false;
     }
@@ -280,7 +297,24 @@ bool VulkanContext::createDevice() {
         .enabledExtensionCount = m_offscreen ? 0u : devExtCount,
         .ppEnabledExtensionNames = m_offscreen ? nullptr : devExts,
     };
-    if (vkCreateDevice(m_phys, &dci, nullptr, &m_device) != VK_SUCCESS) {
+    m_incrementalPresent = !m_offscreen && hasIncrementalPresent;
+    if (m_plInstance) {
+        // One graphics queue for rendering, texture interop and presentation.
+        // Let libplacebo negotiate the full feature chain with the driver.
+        auto params = pl_vulkan_default_params;
+        params.instance = m_instance;
+        params.device = m_phys;
+        params.surface = m_vkSurface;
+        params.max_api_version = m_plInstance->api_version;
+        params.async_compute = params.async_transfer = false;
+        params.extensions = devExts;
+        params.num_extensions = dci.enabledExtensionCount;
+        m_placebo = pl_vulkan_create(m_log, &params);
+    }
+    if (m_placebo) {
+        m_device = m_placebo->device;
+        m_queueFamily = m_placebo->queue_graphics.index;
+    } else if (vkCreateDevice(m_phys, &dci, nullptr, &m_device) != VK_SUCCESS) {
         LAY_ERR("vkCreateDevice failed");
         return false;
     }
@@ -517,6 +551,7 @@ bool VulkanContext::createRenderPass(VkImageLayout finalLayout) {
     };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
         .maxSets = 2048,
         .poolSizeCount = 1,
         .pPoolSizes = &poolSize,
@@ -572,17 +607,6 @@ bool VulkanContext::createPipeline() {
         return false;
     }
 
-    VkPipelineShaderStageCreateInfo stages[2] = {
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_VERTEX_BIT,
-         .module = m_vertModule,
-         .pName = "main"},
-        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = m_fragModule,
-         .pName = "main"},
-    };
-
     VkVertexInputBindingDescription binding = {
         .binding = 0,
         .stride =
@@ -618,11 +642,50 @@ bool VulkanContext::createPipeline() {
         .vertexAttributeDescriptionCount = 5,
         .pVertexAttributeDescriptions = attrs,
     };
+    VkPushConstantRange pushRange = {
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+        .offset = 0,
+        .size =
+            8 *
+            sizeof(float), /* offset(2) screen(2) progress effect amp param */
+    };
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1,
+        .pSetLayouts = &m_descLayout,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pushRange,
+    };
+    if (vkCreatePipelineLayout(m_device, &plci, nullptr, &m_pipelineLayout) !=
+        VK_SUCCESS) {
+        LAY_ERR("vkCreatePipelineLayout failed");
+        return false;
+    }
+
+    m_pipeline = createOverlayPipeline(m_vertModule, m_fragModule, vertexInput,
+                                       VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                                       m_pipelineLayout);
+    return m_pipeline != VK_NULL_HANDLE;
+}
+
+VkPipeline VulkanContext::createOverlayPipeline(
+    VkShaderModule vert, VkShaderModule frag,
+    const VkPipelineVertexInputStateCreateInfo &vertexInput,
+    VkPrimitiveTopology topology, VkPipelineLayout layout) const {
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vert,
+         .pName = "main"},
+        {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = frag,
+         .pName = "main"},
+    };
+
     VkPipelineInputAssemblyStateCreateInfo ia = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-        // 4 vertices per quad: TRIANGLE_STRIP yields both triangles;
-        // TRIANGLE_LIST would draw only one.
-        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+        .topology = topology,
     };
     VkPipelineViewportStateCreateInfo vs = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
@@ -663,26 +726,6 @@ bool VulkanContext::createPipeline() {
         .attachmentCount = 1,
         .pAttachments = &blend,
     };
-    VkPushConstantRange pushRange = {
-        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
-        .offset = 0,
-        .size =
-            8 *
-            sizeof(float), /* offset(2) screen(2) progress effect amp param */
-    };
-    VkPipelineLayoutCreateInfo plci = {
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 1,
-        .pSetLayouts = &m_descLayout,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &pushRange,
-    };
-    if (vkCreatePipelineLayout(m_device, &plci, nullptr, &m_pipelineLayout) !=
-        VK_SUCCESS) {
-        LAY_ERR("vkCreatePipelineLayout failed");
-        return false;
-    }
-
     VkGraphicsPipelineCreateInfo gpci = {
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .stageCount = 2,
@@ -694,16 +737,17 @@ bool VulkanContext::createPipeline() {
         .pMultisampleState = &ms,
         .pColorBlendState = &cb,
         .pDynamicState = &dyn,
-        .layout = m_pipelineLayout,
+        .layout = layout,
         .renderPass = m_renderPass,
         .subpass = 0,
     };
+    VkPipeline pipeline = VK_NULL_HANDLE;
     if (vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &gpci, nullptr,
-                                  &m_pipeline) != VK_SUCCESS) {
+                                  &pipeline) != VK_SUCCESS) {
         LAY_ERR("vkCreateGraphicsPipelines failed");
-        return false;
+        return VK_NULL_HANDLE;
     }
-    return true;
+    return pipeline;
 }
 
 // ---------------------------------------------------------------------------
@@ -745,7 +789,8 @@ bool VulkanContext::createSyncObjects() {
     }
     VkFenceCreateInfo fci = {
         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-        .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+        .flags =
+            m_offscreen ? 0u : VkFenceCreateFlags(VK_FENCE_CREATE_SIGNALED_BIT),
     };
     if (vkCreateFence(m_device, &fci, nullptr, &m_fence) != VK_SUCCESS) {
         LAY_ERR("vkCreateFence failed");
@@ -885,7 +930,7 @@ bool VulkanContext::endFrame(const std::vector<RenderRect> &damage) {
         .pSwapchains = &m_swapchain,
         .pImageIndices = &m_imageIndex,
     };
-    if (!rects.empty()) {
+    if (m_incrementalPresent && !rects.empty()) {
         region.rectangleCount = static_cast<uint32_t>(rects.size());
         region.pRectangles = rects.data();
         regions.sType = VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR;
@@ -1122,19 +1167,26 @@ std::vector<uint8_t> VulkanContext::readbackOffscreen() {
 // Texture helpers
 // ---------------------------------------------------------------------------
 
-VulkanContext::Texture VulkanContext::createTexture(int width, int height) {
+VulkanContext::Texture
+VulkanContext::createTexture(int width, int height, VkFormat format,
+                             bool standaloneDescriptor,
+                             VkImageUsageFlags extraUsage) {
     Texture tex;
+    tex.texelBytes = format == VK_FORMAT_R32G32B32A32_SFLOAT
+                         ? 16
+                         : (format == VK_FORMAT_R8G8B8A8_UNORM ? 4 : 1);
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .imageType = VK_IMAGE_TYPE_2D,
-        .format = VK_FORMAT_R8_UNORM,
+        .format = format,
         .extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height),
                    1},
         .mipLevels = 1,
         .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                 extraUsage,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
@@ -1171,12 +1223,19 @@ VulkanContext::Texture VulkanContext::createTexture(int width, int height) {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = tex.image,
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = VK_FORMAT_R8_UNORM,
+        .format = format,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
     };
+    if (standaloneDescriptor && format == VK_FORMAT_R8_UNORM) {
+        ivi.components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                          VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R};
+    }
     if (vkCreateImageView(m_device, &ivi, nullptr, &tex.view) != VK_SUCCESS) {
         destroyTexture(tex);
         return {};
+    }
+    if (!standaloneDescriptor) {
+        return tex;
     }
     VkDescriptorSetAllocateInfo dai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -1235,10 +1294,11 @@ void VulkanContext::destroyTexture(Texture &tex) {
     tex.uploaded = false;
 }
 
-void VulkanContext::recordUploadTexture(VkCommandBuffer cmd, Texture &tex,
+bool VulkanContext::recordUploadTexture(VkCommandBuffer cmd, Texture &tex,
                                         int width, int height,
                                         const void *pixels, size_t stride) {
-    VkDeviceSize size = static_cast<VkDeviceSize>(width) * height;
+    size_t rowBytes = static_cast<size_t>(width) * tex.texelBytes;
+    VkDeviceSize size = rowBytes * height;
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size,
@@ -1249,7 +1309,7 @@ void VulkanContext::recordUploadTexture(VkCommandBuffer cmd, Texture &tex,
     VkDeviceMemory stagingMem = VK_NULL_HANDLE;
     if (vkCreateBuffer(m_device, &bci, nullptr, &staging) != VK_SUCCESS) {
         LAY_ERR("vkCreateBuffer failed");
-        return;
+        return false;
     }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(m_device, staging, &req);
@@ -1257,7 +1317,7 @@ void VulkanContext::recordUploadTexture(VkCommandBuffer cmd, Texture &tex,
     if (!wantHostVisibleMemory(m_phys, req, memIndex)) {
         LAY_ERR("no host-visible memory for staging");
         vkDestroyBuffer(m_device, staging, nullptr);
-        return;
+        return false;
     }
     VkMemoryAllocateInfo mai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -1271,18 +1331,22 @@ void VulkanContext::recordUploadTexture(VkCommandBuffer cmd, Texture &tex,
         if (stagingMem) {
             vkFreeMemory(m_device, stagingMem, nullptr);
         }
-        return;
+        return false;
     }
     void *mapped = nullptr;
-    vkMapMemory(m_device, stagingMem, 0, size, 0, &mapped);
+    if (vkMapMemory(m_device, stagingMem, 0, size, 0, &mapped) != VK_SUCCESS) {
+        LAY_ERR("could not map texture staging memory");
+        vkDestroyBuffer(m_device, staging, nullptr);
+        vkFreeMemory(m_device, stagingMem, nullptr);
+        return false;
+    }
     const uint8_t *src = static_cast<const uint8_t *>(pixels);
-    if (stride == static_cast<size_t>(width)) {
+    if (stride == rowBytes) {
         memcpy(mapped, src, size);
     } else {
         uint8_t *dst = static_cast<uint8_t *>(mapped);
         for (int y = 0; y < height; y++) {
-            memcpy(dst + y * width, src + y * stride,
-                   static_cast<size_t>(width));
+            memcpy(dst + y * rowBytes, src + y * stride, rowBytes);
         }
     }
     vkUnmapMemory(m_device, stagingMem);
@@ -1336,6 +1400,7 @@ void VulkanContext::recordUploadTexture(VkCommandBuffer cmd, Texture &tex,
     FrameResources &fr = m_frameResources[m_frameIndex % kFramesInFlight];
     fr.buffers.push_back(staging);
     fr.memories.push_back(stagingMem);
+    return true;
 }
 
 bool VulkanContext::ensureDynamicBuffer(DynamicBuffer &buf, VkDeviceSize size,

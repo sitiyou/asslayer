@@ -2,7 +2,7 @@ project(
   'asslayer',
   ['c', 'cpp'],
   meson_version : '>= 1.3.0',
-  version : '0.1.0',
+  version : '0.2.0',
   default_options : ['warning_level=3', 'cpp_std=c++20', 'buildtype=debugoptimized'],
 )
 
@@ -60,6 +60,7 @@ dependencies = [
   wayland_cursor_dep,
   libass_dep,
   vulkan_dep,
+  dependency('libplacebo', version: '>=6.338'),
   fontconfig_dep,
   meson.get_compiler('cpp').find_library('rt', required: false),
   meson.get_compiler('cpp').find_library('m', required: false),
@@ -115,6 +116,8 @@ input_sources = files(
 
 renderer_sources = files(
   'core/renderer/AssRenderer.cpp',
+  'core/renderer/ShaderRenderer.cpp',
+  'core/renderer/HookRenderer.cpp',
   'core/renderer/RenderManager.cpp',
   'core/renderer/Transition.cpp',
   'core/renderer/VulkanContext.cpp',
@@ -228,3 +231,12 @@ pybind11_dep = dependency('pybind11')
 
   test('ui-menu', test_ui_exe)
 
+
+hook_test = executable('hook-render-test',
+  ['tests/hook_render_test.cpp', 'core/renderer/HookRenderer.cpp',
+   'core/renderer/VulkanContext.cpp', subtitle_vert_h, subtitle_frag_h],
+  include_directories: inc, dependencies: dependencies,
+  cpp_args: ['-Wno-missing-field-initializers'],
+)
+test('hook-render', hook_test)
+test('hook-render-cropped', hook_test, args: ['--cropped'])

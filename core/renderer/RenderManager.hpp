@@ -13,6 +13,9 @@
 class RenderManager {
   public:
     void addRenderer(std::unique_ptr<IRenderer> renderer);
+    void removeRenderer(const IRenderer *renderer);
+    bool initialize(VulkanContext &vk);
+    void shutdown();
 
     void setSize(int width, int height);
     void setOffset(double offsetX, double offsetY);

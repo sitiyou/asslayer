@@ -6,8 +6,10 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <variant>
 
 #include "core/app/Application.hpp"
+#include "core/renderer/ShaderRenderer.hpp"
 
 struct PendingUpdate {
     bool paused = false;
@@ -44,7 +46,12 @@ class ApplicationController {
     void stop();
     void join();
 
-    void setAssInput(const std::string &path);
+    void clearInput();
+    void setAssInput(const std::string &content);
+    void setHookInput(std::string content, std::optional<double> playbackTime);
+    void setShaderInput(ShaderScene scene,
+                        std::optional<double> playbackTime = std::nullopt);
+    void setPlaybackTime(double seconds);
     void setStatus(const PendingUpdate &update);
 
     // Show/hide animation; applies on the render thread via the pending
@@ -71,6 +78,8 @@ class ApplicationController {
     std::vector<std::string> pollUiEvents();
 
   private:
+    void queueShader(std::variant<ShaderScene, std::string> source,
+                     std::optional<double> playbackTime);
     void processPendingCommands();
 
     Application m_app;
@@ -78,7 +87,14 @@ class ApplicationController {
 
     std::mutex m_mutex;
     PendingUpdate m_pending;
-    std::string m_pendingAssContent;
+    bool m_pendingClear = false;
+    std::optional<std::string> m_pendingAssContent;
+    struct PendingShader {
+        std::variant<ShaderScene, std::string> scene;
+        std::optional<double> playbackTime;
+    };
+    std::optional<PendingShader> m_pendingShader;
+    std::optional<double> m_pendingPlaybackTime;
     std::vector<UiMenuItem> m_pendingUiMenu;
     bool m_hasPendingUiMenu = false;
 

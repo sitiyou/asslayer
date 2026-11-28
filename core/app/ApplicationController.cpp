@@ -1,6 +1,10 @@
 #include "core/app/ApplicationController.hpp"
 #include "core/utils/Logger.hpp"
 
+#include <cmath>
+#include <stdexcept>
+#include <utility>
+
 ApplicationController::~ApplicationController() {
     stop();
     join();
@@ -41,17 +45,73 @@ void ApplicationController::join() {
     }
 }
 
+void ApplicationController::clearInput() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_pendingClear = true;
+    m_pendingAssContent.reset();
+    m_pendingShader.reset();
+    m_app.wakeForCommands();
+}
+
 void ApplicationController::setAssInput(const std::string &content) {
+    if (content.empty()) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     m_pendingAssContent = content;
+    m_pendingShader.reset();
     LAY_DEBUG("ApplicationController: pending ASS content (%zu bytes)",
               content.size());
+    m_app.wakeForCommands();
+}
+
+namespace {
+void validatePlaybackTime(double seconds) {
+    if (!std::isfinite(seconds) || seconds < 0 || seconds > 10'000'000) {
+        throw std::invalid_argument(
+            "playback time must be within 0..10000000 seconds");
+    }
+}
+} // namespace
+
+void ApplicationController::setShaderInput(ShaderScene scene,
+                                           std::optional<double> playbackTime) {
+    queueShader(std::move(scene), playbackTime);
+}
+void ApplicationController::setHookInput(std::string content,
+                                         std::optional<double> playbackTime) {
+    if (content.empty() || content.find('\0') != std::string::npos)
+        throw std::invalid_argument(
+            "expected nonempty Hook source without NUL bytes");
+    queueShader(std::move(content), playbackTime);
+}
+void ApplicationController::queueShader(
+    std::variant<ShaderScene, std::string> scene,
+    std::optional<double> playbackTime) {
+    if (playbackTime) {
+        validatePlaybackTime(*playbackTime);
+    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_pendingAssContent.reset();
+    if (playbackTime) {
+        m_pendingPlaybackTime.reset();
+    }
+    m_pendingShader.emplace(std::move(scene), playbackTime);
+    m_app.wakeForCommands();
+}
+
+void ApplicationController::setPlaybackTime(double seconds) {
+    validatePlaybackTime(seconds);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_pendingPlaybackTime = seconds;
+    m_app.wakeForCommands();
 }
 
 void ApplicationController::setUiMenu(std::vector<UiMenuItem> items) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_pendingUiMenu = std::move(items);
     m_hasPendingUiMenu = true;
+    m_app.wakeForCommands();
 }
 
 void ApplicationController::openUiMenu(double x, double y) {
@@ -59,11 +119,13 @@ void ApplicationController::openUiMenu(double x, double y) {
     m_pendingMenuX = x;
     m_pendingMenuY = y;
     m_hasPendingOpenMenu = true;
+    m_app.wakeForCommands();
 }
 
 void ApplicationController::resetDrag() {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_hasPendingResetDrag = true;
+    m_app.wakeForCommands();
 }
 
 void ApplicationController::setStatus(const PendingUpdate &update) {
@@ -84,10 +146,11 @@ void ApplicationController::setStatus(const PendingUpdate &update) {
         m_pending.transitionAmplitude = update.transitionAmplitude;
     }
     m_pending.mask |= update.mask;
+    m_app.wakeForCommands();
 }
 
 void ApplicationController::setTransition(TransitionEffect effect,
-                                         int durationMs, int amplitude) {
+                                          int durationMs, int amplitude) {
     PendingUpdate update;
     update.transitionEffect = effect;
     update.transitionDurationMs = durationMs;
@@ -98,8 +161,11 @@ void ApplicationController::setTransition(TransitionEffect effect,
 
 void ApplicationController::processPendingCommands() {
     PendingUpdate pending;
-    std::string assContent;
+    std::optional<std::string> assContent;
+    std::optional<PendingShader> shader;
+    std::optional<double> playbackTime;
     std::vector<UiMenuItem> uiMenu;
+    bool clear;
     bool hasUiMenu = false;
     double menuX = 0.0;
     double menuY = 0.0;
@@ -107,9 +173,12 @@ void ApplicationController::processPendingCommands() {
     bool hasResetDrag = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        clear = std::exchange(m_pendingClear, false);
         pending = m_pending;
         m_pending = {};
-        assContent = std::move(m_pendingAssContent);
+        assContent = std::exchange(m_pendingAssContent, std::nullopt);
+        shader = std::exchange(m_pendingShader, std::nullopt);
+        playbackTime = std::exchange(m_pendingPlaybackTime, std::nullopt);
         hasUiMenu = m_hasPendingUiMenu;
         m_hasPendingUiMenu = false;
         uiMenu = std::move(m_pendingUiMenu);
@@ -135,8 +204,20 @@ void ApplicationController::processPendingCommands() {
         m_app.setTransitionConfig(pending.transitionEffect,
                                   pending.transitionDurationMs,
                                   pending.transitionAmplitude);
-    if (!assContent.empty())
-        m_app.loadAssContent(std::move(assContent));
+    if (clear)
+        m_app.clearInput();
+    if (assContent && !assContent->empty())
+        m_app.loadAssContent(*assContent);
+    if (shader) {
+        auto *hook = std::get_if<std::string>(&shader->scene);
+        bool loaded = hook ? m_app.loadHookContent(std::move(*hook))
+                           : m_app.loadShaderContent(std::move(
+                                 std::get<ShaderScene>(shader->scene)));
+        if (loaded && shader->playbackTime)
+            m_app.setPlaybackTime(*shader->playbackTime);
+    }
+    if (playbackTime)
+        m_app.setPlaybackTime(*playbackTime);
     if (hasUiMenu)
         m_app.setUiMenuItems(std::move(uiMenu));
     if (hasOpenMenu)

@@ -112,6 +112,9 @@ void AssRenderer::loadContent(const std::string &content) {
         ass_free_track(m_track);
         m_track = nullptr;
     }
+    if (m_assContent.empty()) {
+        return;
+    }
     m_track = ass_read_memory(m_library, m_assContent.data(),
                               m_assContent.size(), nullptr);
     if (!m_track) {

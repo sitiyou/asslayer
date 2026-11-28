@@ -1,5 +1,6 @@
 #pragma once
 
+#include <libplacebo/vulkan.h>
 #include <vulkan/vulkan.h>
 
 #include <cstddef>
@@ -32,7 +33,9 @@ class VulkanContext {
     void endOffscreenFrame();
     std::vector<uint8_t> readbackOffscreen();
 
-    bool isReady() const { return m_swapchain != VK_NULL_HANDLE || m_offscreen; }
+    bool isReady() const {
+        return m_swapchain != VK_NULL_HANDLE || m_offscreen;
+    }
     bool isDirty() const { return m_swapchainDirty; }
     void markDirty() { m_swapchainDirty = true; }
 
@@ -62,10 +65,14 @@ class VulkanContext {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkImageView view = VK_NULL_HANDLE;
         VkDescriptorSet set = VK_NULL_HANDLE;
+        uint32_t texelBytes = 1;
         bool uploaded = false; // content valid (layout SHADER_READ_ONLY)
     };
 
-    Texture createTexture(int width, int height);
+    Texture createTexture(int width, int height,
+                          VkFormat format = VK_FORMAT_R8_UNORM,
+                          bool standaloneDescriptor = true,
+                          VkImageUsageFlags extraUsage = 0);
     void destroyTexture(Texture &tex);
 
     // Reset the texture descriptor pool. Only safe after a fence wait (no
@@ -74,7 +81,7 @@ class VulkanContext {
 
     // Record a staging upload of R8 pixels into the texture on cmd.
     // The staging buffer is freed automatically after kFramesInFlight frames.
-    void recordUploadTexture(VkCommandBuffer cmd, Texture &tex, int width,
+    bool recordUploadTexture(VkCommandBuffer cmd, Texture &tex, int width,
                              int height, const void *pixels, size_t stride);
 
     struct DynamicBuffer {
@@ -87,8 +94,14 @@ class VulkanContext {
                              VkBufferUsageFlags usage);
     void destroyDynamicBuffer(DynamicBuffer &buf);
 
+    VkPipeline createOverlayPipeline(
+        VkShaderModule vert, VkShaderModule frag,
+        const VkPipelineVertexInputStateCreateInfo &vertexInput,
+        VkPrimitiveTopology topology, VkPipelineLayout layout) const;
+
     // --- accessors -------------------------------------------------------
 
+    pl_gpu hookGpu() const { return m_placebo ? m_placebo->gpu : nullptr; }
     VkDevice device() const { return m_device; }
     VkPhysicalDevice physicalDevice() const { return m_phys; }
     VkInstance instance() const { return m_instance; }
@@ -110,6 +123,10 @@ class VulkanContext {
     wl_display *m_display = nullptr;
     wl_surface *m_wlSurface = nullptr;
 
+    pl_vk_inst m_plInstance = nullptr;
+    bool m_incrementalPresent = false;
+    pl_vulkan m_placebo = nullptr;
+    pl_log m_log = nullptr;
     VkInstance m_instance = VK_NULL_HANDLE;
     VkPhysicalDevice m_phys = VK_NULL_HANDLE;
     VkDevice m_device = VK_NULL_HANDLE;

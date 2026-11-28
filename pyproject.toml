@@ -4,7 +4,7 @@ build-backend = "mesonpy"
 
 [project]
 name = "asslayer"
-version = "0.1.0"
+version = "0.2.0"
 description = "ASS subtitle desktop overlay for Wayland, rendered with libass and Vulkan"
 readme = "README.md"
 requires-python = ">=3.14"

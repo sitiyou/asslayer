@@ -11,6 +11,27 @@ void RenderManager::addRenderer(std::unique_ptr<IRenderer> renderer) {
     }
 }
 
+void RenderManager::removeRenderer(const IRenderer *renderer) {
+    std::erase_if(m_renderers, [renderer](const auto &candidate) {
+        return candidate.get() == renderer;
+    });
+}
+
+bool RenderManager::initialize(VulkanContext &vk) {
+    for (auto &renderer : m_renderers) {
+        if (!renderer->initialize(vk)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void RenderManager::shutdown() {
+    for (auto &renderer : m_renderers) {
+        renderer->shutdown();
+    }
+}
+
 void RenderManager::setSize(int width, int height) {
     m_width = width;
     m_height = height;

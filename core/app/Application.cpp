@@ -1,5 +1,7 @@
 #include "core/app/Application.hpp"
 #include "core/renderer/AssRenderer.hpp"
+#include "core/renderer/HookRenderer.hpp"
+#include "core/renderer/ShaderRenderer.hpp"
 #include "core/utils/Logger.hpp"
 #include "core/wayland/LayerShellProtocol.hpp"
 #include "wlr-layer-shell-unstable-v1-cpp.h"
@@ -15,6 +17,7 @@
 #include <linux/input-event-codes.h>
 #include <poll.h>
 #include <stdexcept>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
 static const wl_callback_listener frameListener = {Application::frameDone};
@@ -24,6 +27,12 @@ static int64_t nowMs() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
+static double nowSeconds() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) + ts.tv_nsec * 1e-9;
 }
 
 Application::Application(const std::string &surfaceNamespace)
@@ -41,12 +50,22 @@ Application::Application(const std::string &surfaceNamespace)
     if (!initRenderer()) {
         throw std::runtime_error("Failed to initialize ASS renderer");
     }
+    m_commandFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (m_commandFd < 0) {
+        LAY_ERR("Command wakeup unavailable: %s", strerror(errno));
+    }
     LAY_LOG("application initialized");
 }
 
 Application::~Application() {
     LAY_LOG("application shutting down");
+    if (m_commandFd >= 0) {
+        close(m_commandFd);
+    }
     cancelFrameCallback();
+    if (m_vk.device()) {
+        vkDeviceWaitIdle(m_vk.device());
+    }
 }
 
 void Application::run() {
@@ -77,6 +96,13 @@ void Application::run() {
 }
 
 bool Application::initWayland() {
+    const bool reinitialize = m_vk.device() != VK_NULL_HANDLE;
+    if (reinitialize) {
+        vkDeviceWaitIdle(m_vk.device());
+        m_uiMgr.shutdown();
+        m_renderMgr.shutdown();
+        m_vk.shutdown();
+    }
     wl_output *output = nullptr;
     if (!m_waylandCtx.outputs.empty()) {
         output = m_waylandCtx.outputs[0].output;
@@ -103,6 +129,13 @@ bool Application::initWayland() {
         return false;
     }
 
+    if (reinitialize) {
+        if (!m_renderMgr.initialize(m_vk) || !m_uiMgr.initialize(m_vk)) {
+            return false;
+        }
+        m_renderMgr.setSize(m_vk.width(), m_vk.height());
+        m_renderMgr.reset();
+    }
     m_damageGrid.setSurfaceSize(m_surface.width(), m_surface.height());
 
     m_surface.setConfigureCallback(
@@ -187,11 +220,9 @@ void Application::mainLoop() {
         }
         m_waylandCtx.flush();
 
-        struct pollfd fd = {};
-        fd.fd = m_waylandCtx.displayFd();
-        fd.events = POLLIN;
-
-        int ret = poll(&fd, 1, 16);
+        pollfd fds[] = {{m_waylandCtx.displayFd(), POLLIN, 0},
+                        {m_commandFd, POLLIN, 0}};
+        int ret = poll(fds, 2, 16);
         if (ret < 0) {
             if (errno == EINTR) {
                 m_waylandCtx.cancelRead();
@@ -203,7 +234,12 @@ void Application::mainLoop() {
             break;
         }
 
-        if (fd.revents & POLLIN) {
+        if (fds[1].revents & POLLIN) {
+            eventfd_t count;
+            while (eventfd_read(m_commandFd, &count) < 0 && errno == EINTR) {
+            }
+        }
+        if (fds[0].revents & POLLIN) {
             if (m_waylandCtx.readEvents() < 0) {
                 LAY_ERR("Wayland read events error");
                 m_running = false;
@@ -214,9 +250,9 @@ void Application::mainLoop() {
                 m_running = false;
                 break;
             }
-        } else if (fd.revents) {
+        } else if (fds[0].revents) {
             // POLLERR/POLLHUP/POLLNVAL: connection lost
-            LAY_ERR("Wayland connection lost (revents=0x%x)", fd.revents);
+            LAY_ERR("Wayland connection lost (revents=0x%x)", fds[0].revents);
             m_waylandCtx.cancelRead();
             m_running = false;
             break;
@@ -253,10 +289,23 @@ void Application::processState() {
         m_hideFinalized = false;
         m_introPlayed = true;
     }
+    const double currentSeconds = nowSeconds();
     if (m_state.paused && !prevPaused) {
         m_freezeTimestampMs = nowMs() - m_state.startTimeMs;
+        m_shaderFreeze = currentSeconds -
+                         m_shaderEpoch.value_or(m_state.startTimeMs / 1000.0);
+    }
+    if (!m_state.paused && prevPaused && (m_shaderEpoch || m_hookRenderer) &&
+        !m_pendingShaderTime) {
+        m_shaderEpoch = currentSeconds - m_shaderFreeze;
+    }
+    if (m_pendingShaderTime) {
+        m_shaderFreeze = *m_pendingShaderTime;
+        m_shaderEpoch = currentSeconds - *m_pendingShaderTime;
+        m_pendingShaderTime.reset();
     }
     if (m_state.locked != prevLocked) {
+        m_renderMgr.reset();
         if (m_state.locked) {
             m_uiMgr.closeNow();
         }
@@ -306,6 +355,8 @@ bool Application::isFrameNeeded() const {
     return m_running && m_surface.isConfigured() && m_vk.isReady() &&
            (!m_state.hidden || m_transition.isActive() || m_uiMgr.isActive()) &&
            (!m_state.paused || !m_renderMgr.hasRendered() ||
+            (!m_state.hidden && m_shaderRenderer &&
+             m_shaderRenderer->needsUpload()) ||
             m_dragMgr.isDragging() || m_renderMgr.hasOffsetChanged() ||
             m_uiMgr.isActive() || m_transition.isActive());
 }
@@ -322,6 +373,18 @@ void Application::produceFrame(int64_t timestampMs) {
 
     bool showLyrics = !m_state.hidden || m_transition.isActive();
     if (showLyrics) {
+        if (m_shaderRenderer || m_hookRenderer) {
+            const double seconds =
+                m_state.paused
+                    ? m_shaderFreeze
+                    : nowSeconds() -
+                          m_shaderEpoch.value_or(m_state.startTimeMs / 1000.0);
+            if (m_hookRenderer) {
+                m_hookRenderer->setHitTesting(!m_state.locked && !m_state.hidden);
+                m_hookRenderer->setPlaybackTime(seconds);
+            } else
+                m_shaderRenderer->setPlaybackTime(seconds);
+        }
         m_renderMgr.prepare(timestampMs);
     }
     // Glyphs appearing for the first time animate in; this must be decided
@@ -418,7 +481,13 @@ void Application::updateInputRegion() {
 
     std::vector<RenderRect> regions;
     if (!m_state.locked && !m_state.hidden) {
-        if (m_renderMgr.hasContentChanged()) {
+        if (m_hookRenderer) {
+            for (auto rect : m_hookRenderer->hitRegions()) {
+                rect.x += static_cast<int>(m_state.dragOffsetX);
+                rect.y += static_cast<int>(m_state.dragOffsetY);
+                regions.push_back(rect);
+            }
+        } else if (m_renderMgr.hasContentChanged()) {
             // Grid cells were populated in produceFrame (before the present).
             regions = m_damageGrid.buildRegions();
         } else {
@@ -490,10 +559,85 @@ void Application::setInputInteractive(bool on) {
     LAY_DEBUG("keyboard interactivity -> %s", on ? "ON_DEMAND" : "NONE");
 }
 
+void Application::removeOverlay() {
+    if (m_hookRenderer || m_shaderRenderer) {
+        vkDeviceWaitIdle(m_vk.device());
+        if (m_hookRenderer)
+            m_renderMgr.removeRenderer(m_hookRenderer);
+        if (m_shaderRenderer)
+            m_renderMgr.removeRenderer(m_shaderRenderer);
+        m_hookRenderer = nullptr;
+        m_shaderRenderer = nullptr;
+    }
+}
+
+bool Application::loadHookContent(std::string content) {
+    auto hook = std::make_unique<HookRenderer>(std::move(content));
+    if (!hook->initialize(m_vk)) {
+        LAY_ERR("Failed to load libplacebo Hook; check shader syntax and "
+                "Vulkan device features");
+        return false;
+    }
+    removeOverlay();
+    m_assRenderer->loadContent("");
+    if (!m_shaderEpoch && !m_state.startTimeMs && !m_pendingShaderTime)
+        setPlaybackTime(0.0);
+    m_hookRenderer = hook.get();
+    m_renderMgr.addRenderer(std::move(hook));
+    m_renderMgr.reset();
+    LAY_LOG("Loaded libplacebo Hook");
+    return true;
+}
+
+void Application::clearInput() {
+    // Present before retiring GPU resources or preparing the next input.
+    cancelFrameCallback();
+    if (!m_state.hidden && !m_uiMgr.isActive())
+        clearDisplay();
+    removeOverlay();
+    m_assRenderer->loadContent("");
+    m_renderMgr.reset();
+}
+
 void Application::loadAssContent(const std::string &content) {
+    removeOverlay();
     m_assRenderer->loadContent(content);
     m_renderMgr.reset();
     LAY_LOG("Loaded ASS content (%zu bytes)", content.size());
+}
+
+bool Application::loadShaderContent(ShaderScene scene) {
+    auto renderer = std::make_unique<ShaderRenderer>(std::move(scene));
+    if (m_shaderRenderer && m_shaderRenderer->updateResources(*renderer)) {
+        m_renderMgr.reset();
+        return true;
+    }
+    if (!renderer->initializeReplacing(m_vk, m_shaderRenderer)) {
+        LAY_ERR("Failed to initialize shader overlay scene");
+        return false;
+    }
+    removeOverlay();
+    m_assRenderer->loadContent("");
+    m_shaderRenderer = renderer.get();
+    m_renderMgr.addRenderer(std::move(renderer));
+    m_renderMgr.reset();
+    return true;
+}
+
+void Application::setStartTime(int64_t value) {
+    m_state.startTimeMs = value;
+    m_shaderEpoch.reset();
+    m_shaderFreeze = nowSeconds() - value / 1000.0;
+    if (m_shaderRenderer || m_hookRenderer) {
+        m_renderMgr.reset();
+    }
+}
+
+void Application::setPlaybackTime(double value) {
+    m_pendingShaderTime = value;
+    if (m_shaderRenderer || m_hookRenderer) {
+        m_renderMgr.reset();
+    }
 }
 
 void Application::setUiMenuItems(std::vector<UiMenuItem> items) {
@@ -519,7 +663,19 @@ void Application::resetDrag() {
     LAY_DEBUG("drag offset reset");
 }
 
-void Application::requestStop() { m_running = false; }
+void Application::wakeForCommands() const {
+    // A single read drains all notifications. A full counter is already
+    // readable.
+    if (m_commandFd >= 0) {
+        while (eventfd_write(m_commandFd, 1) < 0 && errno == EINTR) {
+        }
+    }
+}
+
+void Application::requestStop() {
+    m_running = false;
+    wakeForCommands();
+}
 
 void Application::setTargetFps(int fps) {
     m_state.targetFps = fps;

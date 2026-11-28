@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/input/CursorManager.hpp"
@@ -23,6 +24,9 @@
 
 struct wl_callback;
 class AssRenderer;
+class ShaderRenderer;
+class HookRenderer;
+struct ShaderScene;
 
 class ApplicationController;
 
@@ -38,7 +42,11 @@ class Application {
 
     void run();
 
+    void clearInput();
     void loadAssContent(const std::string &content);
+    bool loadHookContent(std::string content);
+    bool loadShaderContent(ShaderScene scene);
+    void setPlaybackTime(double seconds);
     void requestStop();
     void setUiMenuItems(std::vector<UiMenuItem> items);
     // Queue a menu open at surface coordinates (tray ContextMenu); consumed by
@@ -49,7 +57,7 @@ class Application {
     void setPaused(bool v) { m_state.paused = v; }
     void setHidden(bool v) { m_state.hidden = v; }
     void setLocked(bool v) { m_state.locked = v; }
-    void setStartTime(int64_t v) { m_state.startTimeMs = v; }
+    void setStartTime(int64_t v);
     void setTargetFps(int v);
     void setTransitionConfig(TransitionEffect effect, int durationMs,
                              int amplitude);
@@ -87,9 +95,17 @@ class Application {
     // pointer is inside the input region, NONE otherwise.
     bool m_keyboardInteractive = false;
 
+    int m_commandFd = -1;
+    void wakeForCommands() const;
     std::atomic<bool> m_running{false};
     wl_callback *m_frameCallback = nullptr;
     AssRenderer *m_assRenderer = nullptr;
+    void removeOverlay();
+    HookRenderer *m_hookRenderer = nullptr;
+    ShaderRenderer *m_shaderRenderer = nullptr;
+    std::optional<double> m_shaderEpoch;
+    std::optional<double> m_pendingShaderTime;
+    double m_shaderFreeze = 0.0;
     std::function<void()> m_processCommands;
     std::function<void(const KeyEvent &)> m_keyEventSink;
     std::function<void(const std::string &)> m_uiEventSink;
