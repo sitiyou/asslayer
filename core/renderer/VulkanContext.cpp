@@ -6,6 +6,7 @@
 #include <wayland-client.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 
@@ -1196,16 +1197,16 @@ VulkanContext::createTexture(int width, int height, VkFormat format,
     }
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(m_device, tex.image, &req);
-    uint32_t memIndex = 0;
-    if (!wantHostVisibleMemory(m_phys, req, memIndex)) {
-        // Images use device-local memory; fall back to any compatible type.
-        VkPhysicalDeviceMemoryProperties props;
-        vkGetPhysicalDeviceMemoryProperties(m_phys, &props);
-        for (uint32_t i = 0; i < props.memoryTypeCount; i++) {
-            if (req.memoryTypeBits & (1u << i)) {
-                memIndex = i;
-                break;
-            }
+    // Optimal-tiled images stay on the GPU. Only staging buffers are mapped.
+    VkPhysicalDeviceMemoryProperties props;
+    vkGetPhysicalDeviceMemoryProperties(m_phys, &props);
+    uint32_t memIndex = std::countr_zero(req.memoryTypeBits);
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        if ((req.memoryTypeBits & (1u << i)) &&
+            (props.memoryTypes[i].propertyFlags &
+             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            memIndex = i;
+            break;
         }
     }
     VkMemoryAllocateInfo mai = {

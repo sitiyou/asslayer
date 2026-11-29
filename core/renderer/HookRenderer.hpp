@@ -38,7 +38,7 @@ class HookRenderer final : public IRenderer {
     bool updateHitRegions();
     pl_dispatch m_dispatch = nullptr;
     pl_tex m_hitMask = nullptr;
-    std::vector<uint8_t> m_cells;
+    std::vector<float> m_cells;
     std::vector<RenderRect> m_hitRegions;
     bool m_hitTesting = true;
     std::string m_source;

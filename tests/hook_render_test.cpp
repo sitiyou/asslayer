@@ -16,6 +16,11 @@ int main(int argc, char **argv) {
 //!BIND HOOKED
 //!WHEN PTS 1.0 >
 vec4 hook() {
+    if (PTS > 3.0) {
+        bool corner = all(equal(ivec2(HOOKED_pos * HOOKED_size),
+                                ivec2(HOOKED_size) - 1));
+        return vec4(0.0, 0.0, 0.0, corner ? 1.0 / 255.0 : 0.0);
+    }
     if (HOOKED_pos.x < 0.5 || HOOKED_pos.y < 0.25)
         return HOOKED_tex(HOOKED_pos);
     return vec4(0.25, 0.0, 0.0, 0.5);
@@ -108,6 +113,15 @@ vec4 hook() {
         auto src = paused.begin() + 4 * (y - 5) * w;
         auto dst = moved.begin() + 4 * (y * w + 7);
         if (!std::equal(src, src + 4 * (w - 7), dst))
+            return 1;
+    }
+    if (!external && !cropped) {
+        // The single least-visible texel lands in a partial 16x16 edge tile.
+        hook.setSize(w - 1, h - 1);
+        render(4);
+        const auto &hits = hook.hitRegions();
+        if (hits.size() != 1 || hits[0].x != w - 16 || hits[0].y != h - 16 ||
+            hits[0].w != 15 || hits[0].h != 15)
             return 1;
     }
     if (argc > 2)

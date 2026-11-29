@@ -170,8 +170,9 @@ bool HookRenderer::createFrames() {
     return true;
 }
 
-// Damage covers the drawing area, but only tiles containing visible pixels should
-// receive pointer events. Read one byte per tile, independently of Hook format.
+// Damage covers the drawing area, but only tiles containing visible pixels
+// should receive pointer events. Read one flag per tile, independently of Hook
+// format.
 bool HookRenderer::updateHitRegions() {
     const int cols = (m_viewport.w + kTileSize - 1) / kTileSize;
     const int rows = (m_viewport.h + kTileSize - 1) / kTileSize;
@@ -179,47 +180,53 @@ bool HookRenderer::updateHitRegions() {
         pl_tex_params mask{};
         mask.w = cols;
         mask.h = rows;
-        mask.format = pl_find_named_fmt(m_gpu, "r8");
-        mask.renderable = true;
+        mask.format =
+            pl_find_fmt(m_gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_STORABLE);
+        mask.storable = true;
         mask.host_readable = true;
         if (!mask.format || !(m_hitMask = pl_tex_create(m_gpu, &mask)))
             return false;
         m_cells.resize(static_cast<size_t>(cols) * rows);
     }
-    pl_shader_desc image{};
-    image.desc = {.name = "overlay", .type = PL_DESC_SAMPLED_TEX};
-    image.binding.object = m_target;
-    pl_shader_const tile{
-        .type = PL_VAR_SINT, .name = "tileSize", .data = &kTileSize};
+    pl_shader_desc images[2]{};
+    images[0].desc = {.name = "overlay", .type = PL_DESC_SAMPLED_TEX};
+    images[0].binding.object = m_target;
+    images[1].desc = {.name = "hits",
+                      .type = PL_DESC_STORAGE_IMG,
+                      .access = PL_DESC_ACCESS_WRITEONLY};
+    images[1].binding.object = m_hitMask;
     pl_custom_shader shader{};
     shader.description = "Overlay hit regions";
+    // Each workgroup tests one tile. Each lane gathers the exact alpha
+    // values of a 2x2 block; clamp-to-edge handles the last partial tile.
+    shader.header = "shared uint tileHit;";
     shader.body = R"(
-        ivec2 lo = ivec2(gl_FragCoord.xy) * tileSize;
-        ivec2 hi = min(lo + tileSize, textureSize(overlay, 0));
-        float hit = 0.0;
-        for (int y = lo.y; y < hi.y && hit == 0.0; ++y)
-            for (int x = lo.x; x < hi.x; ++x)
-                if (texelFetch(overlay, ivec2(x, y), 0).a > 0.0) {
-                    hit = 1.0;
-                    break;
-                }
-        color = vec4(hit);
+        if (gl_LocalInvocationIndex == 0u) tileHit = 0u;
+        barrier();
+        vec2 uv = (vec2(gl_GlobalInvocationID.xy) * 2.0 + 1.0)
+                        / vec2(textureSize(overlay, 0));
+        if (any(greaterThan(textureGather(overlay, uv, 3), vec4(0.0))))
+            atomicOr(tileHit, 1u);
+        barrier();
+        if (gl_LocalInvocationIndex == 0u)
+            imageStore(hits, ivec2(gl_WorkGroupID.xy), vec4(float(tileHit)));
     )";
-    shader.output = PL_SHADER_SIG_COLOR;
-    shader.descriptors = &image;
-    shader.num_descriptors = 1;
-    shader.constants = &tile;
-    shader.num_constants = 1;
+    shader.compute = true;
+    shader.compute_shmem = sizeof(uint32_t);
+    shader.compute_group_size[0] = shader.compute_group_size[1] = kTileSize / 2;
+    shader.descriptors = images;
+    shader.num_descriptors = 2;
     auto pass = pl_dispatch_begin(m_dispatch);
     if (!pl_shader_custom(pass, &shader)) {
         pl_dispatch_abort(m_dispatch, &pass);
         return false;
     }
-    pl_dispatch_params draw{.shader = &pass, .target = m_hitMask};
+    pl_dispatch_compute_params draw{.shader = &pass,
+                                    .dispatch_size = {cols, rows, 1}};
     pl_tex_transfer_params read{};
     read.tex = m_hitMask;
     read.ptr = m_cells.data();
-    if (!pl_dispatch_finish(m_dispatch, &draw) ||
+    if (!pl_dispatch_compute(m_dispatch, &draw) ||
         !pl_tex_download(m_gpu, &read))
         return false;
     for (int y = 0; y < rows; ++y) {
