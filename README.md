@@ -6,15 +6,17 @@ and provide interactive menus. Requires a compositor supporting wlr-layer-shell.
 
 ## Install
 
-Requires Python 3.14+, a C++20 compiler, Meson 1.3+, Ninja, pkg-config,
-Wayland (including wayland-scanner), Vulkan headers and loader, shaderc
-(including glslc), libass, libplacebo 6.338 or later with Vulkan support, and fontconfig. Install the development headers
-for these libraries when building from source.
+Use CPython 3.14 or later on Wayland. Installation from the source
+distribution builds a C++20 extension. Install a C++ compiler,
+Meson 1.3 or later, Ninja, `pkg-config`, `wayland-scanner`, `glslc`,
+and the development files for Wayland, Vulkan, libass, fontconfig
+and libplacebo 6.338 or later with Vulkan support.
+[CI dependency list](https://github.com/sitiyou/asslayer/blob/main/.github/workflows/publish.yml)
 
 From a source checkout:
 
-```bash
-uv venv
+```sh
+uv venv --python 3.14
 uv pip install --group dev
 uv pip install .
 ```
@@ -29,7 +31,7 @@ from asslayer import ApplicationController
 
 ctrl = ApplicationController(namespace="my-subtitles")
 try:
-    ctrl.set_ass_input(Path("subtitles.ass").read_text())
+    ctrl.set_ass_input(Path("subtitles.ass").read_text(encoding="utf-8"))
     ctrl.set_status(start_time_ms=int(time.monotonic() * 1000))
     ctrl.start()
     input("Press Enter to stop\n")
@@ -58,7 +60,8 @@ Supply menus with `set_ui_menu`, using dictionaries with `label`, optional
 Set `ASSLAYER_DEBUG=1` before importing asslayer to enable engine debug logs.
 Unset it or set it to `0` to disable debug logs.
 
-Call `ctrl.clear_input()` on a track change to clear ASS or shader lyrics while awaiting the next input. Playback and drag state carry over.
+Use `clear_input()` to clear the current overlay while retaining playback and drag state.
+See [the type stub](https://github.com/sitiyou/asslayer/blob/main/asslayer.pyi) for method signatures.
 
 ## Play a single mpv Hook
 
@@ -85,9 +88,13 @@ finally:
     ctrl.join()
 ```
 
-From this checkout, run `python scripts/play-shader-scene.py song.hook`.
-Type a time in seconds to seek, `p` to play or pause, and `q` to quit.
-A self-contained overlay Hook can declare its conservative drawing bounds with six dynamic float parameters. Initialize `OVERLAY_LEFT/TOP/RIGHT/BOTTOM` (four separate parameters) to normalized canvas edges and `OVERLAY_CANVAS_W/H` to zero. When cropping, asslayer sets the canvas dimensions in pixels and replaces left/top with the aligned crop origin in normalized units. The Hook maps local pixels back to full-canvas coordinates for drawing. Without these parameters asslayer renders the full surface.
+A self-contained Hook can publish its conservative drawing bounds through six
+dynamic float parameters. Initialize `OVERLAY_LEFT`, `OVERLAY_TOP`,
+`OVERLAY_RIGHT` and `OVERLAY_BOTTOM` to the normalized canvas edges. Initialize
+`OVERLAY_CANVAS_W` and `OVERLAY_CANVAS_H` to zero. For a crop, asslayer supplies
+the full canvas size in pixels and replaces left and top with the aligned crop
+origin in normalized units. The Hook uses these values to map local pixels to
+full-canvas coordinates. Hooks without the parameters use the full surface.
 
 Hook playback requires a libplacebo-compatible Vulkan device. The input is a
 transparent RGBA canvas at the overlay's dimensions. Hooks that draw their own
@@ -96,26 +103,28 @@ see transparent black. The rendered texture uses premultiplied alpha for
 compositing. Unlocked Hooks support dragging and the context menu over tiles containing
 visible pixels. Transparent tiles pass clicks through to the desktop.
 
-## Continuous shader overlays
+## Test a Hook or shader scene interactively
 
-Open a resource directory from kara-templater's `Scene.export_resources` with
-`python scripts/play-shader-scene.py chorus-resources`. Enter an absolute song time
-in seconds to seek, or enter `p` to toggle playback. The same pipeline and
-textures serve every time in the exported interval.
-
-To compile and play a Python `kara-templater` `Scene` factory directly, put a
-zero-argument factory in a Python file and run it in an environment with
-kara-templater 2.0 and asslayer installed:
+From this checkout, use the [playback script](https://github.com/sitiyou/asslayer/blob/main/scripts/play-shader-scene.py)
+in a running Wayland session:
 
 ```sh
-python scripts/play-shader-scene.py song_scene.py --factory build_scene --fps 60
+python scripts/play-shader-scene.py song.hook
+python scripts/play-shader-scene.py chorus-resources
+python scripts/play-shader-scene.py song_scene.py --factory build_scene
 ```
 
-The script compiles the scene once via `Scene.export_resources` and submits the
-continuous SPIR-V pipeline and textures with `set_shader_input`. Seeking and
-playback run directly on the GPU via `set_playback_time(seconds)`.
+A resource directory comes from `Scene.export_resources()`. A factory
+takes no arguments and returns a `kara_templater.Scene`. Use an environment
+with kara-templater v2 installed for the factory command. The resource and
+factory modes use `glslc` to compile SPIR-V for `set_shader_input()`.
+
+The overlay starts paused. Enter an absolute time in seconds to seek, `p`
+to toggle playback, `h` to toggle visibility, `r` to reset drag or `q`
+to quit. With a timed Hook or scene, seeking while paused should redraw the
+chosen time. The script's `--fps` controls the overlay redraw rate.
 
 ## License
 
-GPL-3.0-only. See LICENSE. Vendored Dear ImGui retains its own license in
-`vendor/imgui/LICENSE.txt`.
+GPL-3.0-only. See [LICENSE](https://github.com/sitiyou/asslayer/blob/main/LICENSE) and the
+[vendored Dear ImGui license](https://github.com/sitiyou/asslayer/blob/main/vendor/imgui/LICENSE.txt).
