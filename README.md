@@ -103,21 +103,17 @@ Open a resource directory from kara-templater's `Scene.export_resources` with
 in seconds to seek, or enter `p` to toggle playback. The same pipeline and
 textures serve every time in the exported interval.
 
-To evaluate Python callbacks at each requested timestamp, put a zero-argument Scene
-factory in a Python file and run it in an environment with kara-templater and
-asslayer installed:
+To compile and play a Python `kara-templater` `Scene` factory directly, put a
+zero-argument factory in a Python file and run it in an environment with
+kara-templater 2.0 and asslayer installed:
 
 ```sh
 python scripts/play-shader-scene.py song_scene.py --factory build_scene --fps 60
 ```
 
-The producer queries the factory's prepared Scene at the requested media time.
-During playback it uses a monotonic clock and skips expired samples when
-evaluation takes longer than a refresh interval. Each sample is submitted with
-`set_shader_input(..., playback_time=seconds)` so the render thread presents
-the matching resources and clock together. The renderer can reuse unchanged
-SPIR-V and textures across samples. Portable scenes can seek directly with
-`set_playback_time(seconds)`.
+The script compiles the scene once via `Scene.export_resources` and submits the
+continuous SPIR-V pipeline and textures with `set_shader_input`. Seeking and
+playback run directly on the GPU via `set_playback_time(seconds)`.
 
 ## License
 
